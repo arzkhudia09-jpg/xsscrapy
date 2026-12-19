@@ -9,6 +9,9 @@ import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
+from scrapy.exceptions import DropItem
+from scrapy.http import Request, Response
+
 from xsscrapy.pipelines import XSSCharFinder
 from xsscrapy.scope import validate_http_url
 
@@ -38,14 +41,27 @@ class TargetURLTests(unittest.TestCase):
     def test_report_filename_is_valid_for_ipv6_loopback(self):
         self.assertEqual(
             XSSCharFinder().get_filename("http://[::1]:8080/"),
-            "ipv6-loopback.txt",
+            "report-ipv6-loopback.txt",
         )
 
     def test_report_filename_is_valid_for_other_ipv6_addresses(self):
         self.assertEqual(
             XSSCharFinder().get_filename("https://[2001:db8::1]/"),
-            "ipv6-2001-db8--1.txt",
+            "report-ipv6-2001-db8--1.txt",
         )
+
+    def test_non_text_response_is_skipped_without_pipeline_error(self):
+        response = Response(
+            url="https://example.com/image.png",
+            body=b"\x89PNG\r\n\x1a\n",
+            request=Request(
+                "https://example.com/image.png",
+                meta={"payload": "test", "delim": "test", "xss_param": "Cookie"},
+            ),
+        )
+
+        with self.assertRaises(DropItem):
+            XSSCharFinder().process_item({"resp": response}, spider=None)
 
     def test_target_file_supports_bare_hosts_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -109,7 +125,7 @@ class LocalScanIntegrationTests(unittest.TestCase):
                     timeout=60,
                 )
                 output = result.stdout + result.stderr
-                report = Path(directory) / "127.0.0.1.txt"
+                report = Path(directory) / "report" / "report-127.0.0.1.txt"
 
                 self.assertEqual(result.returncode, 0, output)
                 self.assertIn("Spider closed (finished)", output)
@@ -117,7 +133,11 @@ class LocalScanIntegrationTests(unittest.TestCase):
                 self.assertIn(str(report.resolve()), output)
                 self.assertNotIn("spider_exceptions/count", output)
                 self.assertTrue(report.is_file())
-                self.assertIn("Unfiltered:", report.read_text(encoding="utf-8"))
+                report_text = report.read_text(encoding="utf-8")
+                self.assertIn("XSScrapy Scan Report", report_text)
+                self.assertIn("Finding 1: Possible reflected XSS", report_text)
+                self.assertIn("Unfiltered input:", report_text)
+                self.assertIn("Evidence:", report_text)
         finally:
             server.shutdown()
             server.server_close()
@@ -151,6 +171,8 @@ class LocalScanIntegrationTests(unittest.TestCase):
             environment["PYTHONPATH"] = str(repository)
 
             with tempfile.TemporaryDirectory(prefix="xsscrapy-batch-test-") as directory:
+                working_directory = Path(directory) / "scanner"
+                working_directory.mkdir()
                 target_file = Path(directory) / "targets.txt"
                 port = server.server_address[1]
                 target_file.write_text(
@@ -167,14 +189,14 @@ class LocalScanIntegrationTests(unittest.TestCase):
                         "-r",
                         "0",
                     ],
-                    cwd=directory,
+                    cwd=working_directory,
                     env=environment,
                     capture_output=True,
                     text=True,
                     timeout=90,
                 )
                 output = result.stdout + result.stderr
-                report = Path(directory) / "127.0.0.1.txt"
+                report = Path(directory) / "report" / "report-127.0.0.1.txt"
 
                 self.assertEqual(result.returncode, 0, output)
                 self.assertIn("Completed batch: 2 target(s) scanned.", output)
@@ -182,7 +204,10 @@ class LocalScanIntegrationTests(unittest.TestCase):
                 self.assertIn("Vulnerabilities found: No.", output)
                 self.assertIn(str(report.resolve()), output)
                 self.assertTrue(report.is_file())
-                self.assertFalse((Path(directory) / "localhost.txt").exists())
+                self.assertFalse((working_directory / "report").exists())
+                self.assertFalse(
+                    (Path(directory) / "report" / "report-localhost.txt").exists()
+                )
         finally:
             server.shutdown()
             server.server_close()

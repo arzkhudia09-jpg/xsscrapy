@@ -62,7 +62,7 @@ python .\xsscrapy.py -u "https://example.com/" -c 4 -r 60
 python .\xsscrapy.py -i "C:\Users\you\authorized-subdomains.txt" -l "username" -p "password" -r 60
 ```
 
-Findings are written to a file named for the target host, such as `example.com.txt`, in the current working directory. Results are indications for manual verification, not proof of exploitability.
+Findings are written only when detected. For a target list, reports are saved beside that list in a `report` folder, using names such as `report-example.com.txt`. For a single URL, the `report` folder is created in the current working directory. Reports include a scan header and clearly labeled finding details. Results are indications for manual verification, not proof of exploitability.
 
 ## Tests
 

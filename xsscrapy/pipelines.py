@@ -3,6 +3,8 @@
 # Don't forget to add your pipeline to the ITEM_PIPELINES setting
 # See: http://doc.scrapy.org/en/latest/topics/item-pipeline.html
 from scrapy.exceptions import DropItem
+from scrapy.http import TextResponse
+from datetime import datetime
 from html import unescape
 from xsscrapy.items import vuln#, inj_resp
 import re
@@ -22,24 +24,31 @@ class XSSCharFinder(object):
         self.finding_count = 0
 
     def get_filename(self, url):
-        filename = 'xsscrapy-vulns.txt'
         host = urlparse(url).hostname
         if host == '::1':
-            filename = 'ipv6-loopback.txt'
+            domain = 'ipv6-loopback'
         elif host and ':' in host:
-            filename = 'ipv6-' + host.replace(':', '-') + '.txt'
+            domain = 'ipv6-' + host.replace(':', '-')
         elif host:
-            filename = host + '.txt'
-            
-        return filename
+            domain = host
+        else:
+            domain = 'unknown-target'
+
+        return f'report-{domain}.txt'
         
     def open_spider(self, spider):
-        self.filename = self.get_filename(spider.url)
+        report_dir = spider.crawler.settings.get(
+            'REPORT_DIR', str(Path.cwd() / 'report')
+        )
+        self.report_dir = Path(report_dir).resolve()
+        self.filename = self.report_dir / self.get_filename(spider.url)
+        self.target_url = spider.url
+        self.scan_started = datetime.now().astimezone().isoformat(timespec='seconds')
         self.finding_count = 0
 
     def close_spider(self, spider):
         if self.finding_count:
-            report_path = Path(self.filename).resolve()
+            report_path = self.filename.resolve()
             print(
                 f"Scan complete: Vulnerabilities found: Yes. "
                 f"Report path: {report_path}"
@@ -49,6 +58,11 @@ class XSSCharFinder(object):
 
     def process_item(self, item, spider):
         response = item['resp']
+        if not isinstance(response, TextResponse):
+            raise DropItem(
+                'Skipping non-text response from %s.' % response.url
+            )
+
         meta = response.meta
 
         payload = meta['payload']
@@ -995,44 +1009,62 @@ class XSSCharFinder(object):
         return event_attributes
 
     def write_to_file(self, item, spider):
-        with open(self.filename, 'a+') as f:
-            f.write('\n')
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        finding_type = (
+            'Possible SQL injection'
+            if str(item.get('line', '')).startswith('Possible SQL injection error!')
+            else 'Possible reflected XSS'
+        )
 
-            f.write('URL: '+item['orig_url']+'\n')
-            spider.log('    URL: '+item['orig_url'], level=INFO)
+        with self.filename.open('a', encoding='utf-8', newline='\n') as report:
+            if self.finding_count == 0:
+                report.write(
+                    'XSScrapy Scan Report\n'
+                    '====================\n'
+                    f'Scan started: {self.scan_started}\n'
+                    f'Target: {self.target_url}\n\n'
+                )
 
-            f.write('response URL: '+item['resp_url']+'\n')
-            spider.log('    response URL: '+item['resp_url'], level=INFO)
-
+            finding_heading = f'Finding {self.finding_count + 1}: {finding_type}'
+            report.write(f'{finding_heading}\n{"-" * len(finding_heading)}\n')
+            fields = [
+                ('Finding type', finding_type),
+                ('Target URL', item['orig_url']),
+                ('Response URL', item['resp_url']),
+            ]
             if 'POST_to' in item:
-                f.write('POST url: '+item['POST_to']+'\n')
-                spider.log('    POST url: '+item['POST_to'], level=INFO)
-
-            f.write('Unfiltered: '+item['unfiltered']+'\n')
-            spider.log('    Unfiltered: '+item['unfiltered'], level=INFO)
-
-            f.write('Payload: '+item['xss_payload']+'\n')
-            spider.log('    Payload: '+item['xss_payload'], level=INFO)
-
-            f.write('Type: '+item['xss_place']+'\n')
-            spider.log('    Type: '+item['xss_place'], level=INFO)
-
-            f.write('Injection point: '+item['xss_param']+'\n')
-            spider.log('    Injection point: '+item['xss_param'], level=INFO)
-
+                fields.append(('POST URL', item['POST_to']))
+            fields.extend([
+                ('Injection location', item['xss_place']),
+                ('Injection point', item['xss_param']),
+                ('Unfiltered input', item['unfiltered']),
+                ('Test payload', item['xss_payload']),
+            ])
             if 'sugg_payloads' in item:
-                suggested = ', '.join(item['sugg_payloads'])
-                f.write('Possible payloads: '+suggested+'\n')
-                spider.log('    Possible payloads: '+suggested, level=INFO)
-
-            # Cut off the line at 500
-            #f.write('Line: '+item['line'][-500:]+'\n')
-            f.write('Line: '+item['line']+'\n')
-            spider.log('    Line: '+item['line'], level=INFO)
-
+                fields.append(('Suggested payloads', item['sugg_payloads']))
+            fields.append(('Evidence', item['line']))
             if 'error' in item:
-                f.write('Error: '+item['error']+'\n')
-                spider.log('    Error: '+item['error'], level=INFO)
+                fields.append(('Notes', item['error']))
+
+            for label, value in fields:
+                report.write(f'{label}:\n')
+                for line in str(value).splitlines() or ['(empty)']:
+                    report.write(f'  {line}\n')
+            report.write('\n')
+
+        spider.log(f'    URL: {item["orig_url"]}', level=INFO)
+        spider.log(f'    response URL: {item["resp_url"]}', level=INFO)
+        if 'POST_to' in item:
+            spider.log(f'    POST url: {item["POST_to"]}', level=INFO)
+        spider.log(f'    Unfiltered: {item["unfiltered"]}', level=INFO)
+        spider.log(f'    Payload: {item["xss_payload"]}', level=INFO)
+        spider.log(f'    Type: {item["xss_place"]}', level=INFO)
+        spider.log(f'    Injection point: {item["xss_param"]}', level=INFO)
+        if 'sugg_payloads' in item:
+            spider.log(f'    Possible payloads: {item["sugg_payloads"]}', level=INFO)
+        spider.log(f'    Line: {item["line"]}', level=INFO)
+        if 'error' in item:
+            spider.log(f'    Error: {item["error"]}', level=INFO)
 
         self.finding_count += 1
 

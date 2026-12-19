@@ -24,6 +24,7 @@ def get_args():
                               help="Authorized target URL, e.g. https://example.com/")
     target_group.add_argument('-i', '--input-file',
                               help="Text file containing one target URL or hostname per line")
+    parser.add_argument('--report-dir', help=argparse.SUPPRESS)
     parser.add_argument('-l', '--login', help="Login name; -l danmcinerney")
     parser.add_argument('-p', '--password', help="Login password")
     parser.add_argument('-c', '--connections', type=int, default=4,
@@ -99,9 +100,11 @@ def build_child_args(args, target):
 
 def run_batch(args, targets):
     failures = []
+    report_dir = Path(args.input_file).resolve().parent / 'report'
     for index, target in enumerate(targets, 1):
         print(f"[{index}/{len(targets)}] Scanning {target}")
         command = build_child_args(args, target)
+        command += ['--report-dir', str(report_dir)]
         environment = os.environ.copy()
         project_dir = str(Path(__file__).resolve().parent)
         environment['SCRAPY_SETTINGS_MODULE'] = 'xsscrapy.settings'
@@ -135,6 +138,7 @@ def run_single(args, target):
     from scrapy.cmdline import execute
 
     try:
+        report_dir = Path(args.report_dir or (Path.cwd() / 'report')).resolve()
         cookie_key = args.cookie.split('=',1)[0] if args.cookie else None
         cookie_value = ''.join(args.cookie.split('=',1)[1:]) if args.cookie else None
         if args.cookie and ('=' not in args.cookie or not cookie_key):
@@ -152,6 +156,7 @@ def run_single(args, target):
             '-s', f'CONCURRENT_REQUESTS_PER_DOMAIN={1 if args.ratelimit else args.connections}',
             '-s', f'DOWNLOAD_DELAY={delay}',
             '-s', 'RANDOMIZE_DOWNLOAD_DELAY=False',
+            '-s', f'REPORT_DIR={report_dir}',
         ])
     except KeyboardInterrupt:
         sys.exit()
